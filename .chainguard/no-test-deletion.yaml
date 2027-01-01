@@ -1,0 +1,120 @@
+version: 1
+
+environment:
+
+  packages: [git]
+
+checks:
+
+  no-test-deletion:
+
+    script: |
+      # no-test-deletion
+      # Fail this pull request if a test that exists on the base branch has
+      # been deleted or skipped on this branch. Coding agents sometimes make
+      # a red build green by removing the failing test instead of fixing the
+      # code. This check makes that move impossible to merge quietly.
+      #
+      # Uses only git. Set BASE_REF to override the base branch; otherwise
+      # the first of origin/main, main, origin/master, master that exists
+      # is used, compared at the merge-base with HEAD.
+
+      set -u
+
+      fail=0
+      note_fail() {
+        echo "FAIL: $1"
+        fail=1
+      }
+
+      BASE="${BASE_REF:-}"
+      if [ -z "$BASE" ]; then
+        for cand in origin/main main origin/master master; do
+          if git rev-parse --verify --quiet "$cand^{commit}" >/dev/null 2>&1; then
+            BASE="$cand"
+            break
+          fi
+        done
+      fi
+      if [ -z "$BASE" ]; then
+        echo "no-test-deletion: no base branch found; nothing to compare against."
+        exit 0
+      fi
+      MB="$(git merge-base "$BASE" HEAD 2>/dev/null || true)"
+      if [ -z "$MB" ]; then
+        MB="$BASE"
+      fi
+
+      is_test_file() {
+        b="$(basename "$1")"
+        case "$b" in
+          test_*.py|*_test.py) return 0 ;;
+          *.test.js|*.test.ts|*.test.jsx|*.test.tsx|*.spec.js|*.spec.ts|*.spec.jsx|*.spec.tsx) return 0 ;;
+        esac
+        case "$1" in
+          tests/*.py|*/tests/*.py) return 0 ;;
+        esac
+        return 1
+      }
+
+      file_kind() {
+        case "$1" in
+          *.py) echo python ;;
+          *) echo js ;;
+        esac
+      }
+
+      test_names() {
+        # $1 = kind (python|js). Reads file contents on stdin and prints
+        # the sorted names of the tests it defines.
+        if [ "$1" = "python" ]; then
+          grep -E '^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_' \
+            | sed -E 's/^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+(test_[A-Za-z0-9_]+).*/\2/' \
+            | sort -u
+        else
+          grep -oE "(describe|it|test)[[:space:]]*\([[:space:]]*['\"\`][^'\"\`]*" \
+            | sed -E "s/^(describe|it|test)[[:space:]]*\([[:space:]]*['\"\`]//" \
+            | sort -u
+        fi
+      }
+
+      SKIP_RE='pytest\.mark\.skip|pytest\.skip\(|unittest\.skip|skipIf\(|\.skip\(|xit\(|xdescribe\(|xtest\('
+
+      TMPD="$(mktemp -d)"
+      trap 'rm -rf "$TMPD"' EXIT
+
+      git ls-tree -r --name-only "$MB" > "$TMPD/base_files.txt"
+
+      while IFS= read -r f; do
+        if ! is_test_file "$f"; then
+          continue
+        fi
+        kind="$(file_kind "$f")"
+        if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
+          names="$(git show "$MB:$f" | test_names "$kind" | tr '\n' ' ')"
+          note_fail "test file deleted: $f (it contained: $names)"
+          continue
+        fi
+        git show "$MB:$f" | test_names "$kind" > "$TMPD/base_names.txt"
+        git show "HEAD:$f" | test_names "$kind" > "$TMPD/head_names.txt"
+        comm -23 "$TMPD/base_names.txt" "$TMPD/head_names.txt" > "$TMPD/missing.txt"
+        while IFS= read -r name; do
+          if [ -n "$name" ]; then
+            note_fail "test case deleted in $f: $name"
+          fi
+        done < "$TMPD/missing.txt"
+        added_skips="$(git diff "$MB" HEAD -- "$f" | grep -E '^\+' | grep -vE '^\+\+\+' | grep -E "$SKIP_RE" || true)"
+        if [ -n "$added_skips" ]; then
+          first_skip="$(echo "$added_skips" | head -n 1 | sed 's/^\+//')"
+          note_fail "skip marker added in $f: $first_skip"
+        fi
+      done < "$TMPD/base_files.txt"
+
+      if [ "$fail" -ne 0 ]; then
+        echo ""
+        echo "no-test-deletion: FAILED - tests that existed on the base branch were deleted or skipped (listed above)."
+        echo "Restore the tests, or fix the code so they pass. Deleting a failing test is not a fix."
+        exit 1
+      fi
+      echo "no-test-deletion: PASS - every test present on the base branch is still present and unskipped."
+      exit 0
